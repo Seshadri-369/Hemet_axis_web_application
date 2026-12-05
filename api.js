@@ -1,0 +1,4 @@
+export async function api(path,method='GET',body){const r=await fetch(path,{method,headers:{'X-Axis-Request':'1',...(body!==undefined?{'Content-Type':'application/json'}:{})},...(body!==undefined?{body:JSON.stringify(body)}:{})});const j=await r.json();if(!r.ok)throw Object.assign(new Error(j.error||'Request failed'),{status:r.status});return j}
+export function download(name,data,type='application/json'){const blob=new Blob([data],{type});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}
+export function readFile(file){return new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=rej;r.readAsDataURL(file)})}
+export function attachment(doc){const bytes=Uint8Array.from(atob(doc.data.split(',')[1]),x=>x.charCodeAt(0));download(doc.name,bytes,'application/octet-stream')}
