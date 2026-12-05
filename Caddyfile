@@ -1,0 +1,3 @@
+{$AXIS_DOMAIN} {
+    reverse_proxy axis:8080
+}

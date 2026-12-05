@@ -1,0 +1,10 @@
+private/
+.env
+.env.*
+.git/
+__pycache__/
+*.sqlite3*
+tests/
+node_modules
+web/dist
+.git

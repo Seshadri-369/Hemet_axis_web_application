@@ -1,0 +1,35 @@
+services:
+  axis:
+    build: .
+    restart: unless-stopped
+    environment:
+      AXIS_SECURE_COOKIE: "1"
+      AXIS_PUBLIC_URL: https://${AXIS_DOMAIN:?Set AXIS_DOMAIN}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      AXIS_ENABLE_GMAIL: ${AXIS_ENABLE_GMAIL:-0}
+      AXIS_OPERATOR: ${AXIS_OPERATOR:?Set AXIS_OPERATOR}
+      AXIS_CONTACT: ${AXIS_CONTACT:?Set AXIS_CONTACT}
+      AXIS_BACKUP_RETENTION: ${AXIS_BACKUP_RETENTION:?Set AXIS_BACKUP_RETENTION}
+    volumes:
+      - axis-data:/data
+    expose:
+      - "8080"
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - axis
+    environment:
+      AXIS_DOMAIN: ${AXIS_DOMAIN:?Set AXIS_DOMAIN in .env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+volumes:
+  axis-data:
+  caddy-data:
+  caddy-config:
