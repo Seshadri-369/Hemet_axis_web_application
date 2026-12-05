@@ -1,7 +1,7 @@
 """Google OAuth code flow + read-only, user-selected imports. No refresh tokens.
 Provider requests are restricted to fixed Google endpoints; grants live in RAM.
 """
-import os, re, time, secrets, hashlib, base64, json, threading
+import os, re, time, secrets, hashlib, base64, json, threading, socket, ssl, logging
 from urllib.parse import urlencode, quote, urlsplit
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
@@ -29,7 +29,17 @@ def prune():
     for store in (FLOWS,GRANTS):
         for k,v in list(store.items()):
             if v['expires']<=n:store.pop(k,None)
+def validate_credentials():
+    # Do not silently trim secrets or print credential values.
+    if not CLIENT or not SECRET:
+        raise ValueError('Google OAuth credentials are missing. Check Railway variables.')
+    if any(ch.isspace() for value in (CLIENT, SECRET) for ch in value) or any(ch in value for value in (CLIENT, SECRET) for ch in ('"', "'", '{', '}')):
+        raise ValueError('Google OAuth credentials contain whitespace, quotes or JSON. Enter the individual raw values in Railway.')
+    if not configured():
+        raise ValueError('Google OAuth public URL is invalid. Check AXIS_PUBLIC_URL.')
+
 def create_flow(purpose,owner,session):
+    validate_credentials()
     state=secrets.token_urlsafe(32); verifier=secrets.token_urlsafe(64)
     challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
     with LOCK:
@@ -45,16 +55,72 @@ def consume_flow(state,cookie,owner,session):
     if not flow or flow['owner']!=owner or flow['session']!=session:raise ValueError('Sign-in expired or session changed. Start again.')
     return flow
 
+# Only fixed diagnostic labels and allowlisted provider codes are logged.
+# Never log request URLs, provider descriptions, headers, bodies or exceptions.
+LOG=logging.getLogger('axis.google')
+SAFE_ERRORS={
+    'invalid_client':'Google rejected the client credentials. Verify that Client ID and Client Secret belong to the same OAuth client.',
+    'invalid_grant':'Google rejected the authorization grant. Start a fresh connection; check redirect URI and OAuth client configuration if repeated.',
+    'redirect_uri_mismatch':'Google rejected the redirect URI. Verify the exact callback URL in Google Cloud and Railway.',
+    'access_denied':'Google denied authorization. Check consent and the test-user list.',
+    'unauthorized_client':'Google has not authorized this OAuth client for the requested flow. Check client type and configuration.',
+    'invalid_scope':'Google rejected a requested scope. Check configured scopes and consent permissions.',
+    'invalid_request':'Google rejected the request format. Check the OAuth client and redirect configuration.',
+    'unsupported_grant_type':'Google rejected the OAuth grant type. Review integration configuration.',
+    'insufficient_scope':'Google requires additional read-only permission. Reconnect and grant the requested scope.',
+    'PERMISSION_DENIED':'Google denied API access. Check API enablement, consent and granted scopes.',
+    'UNAUTHENTICATED':'Google rejected the access token. Reconnect Google.',
+    'RESOURCE_EXHAUSTED':'Google API quota or rate limit reached. Try again later.',
+}
+
+def request_stage(url):
+    if url==TOKEN:return 'token_exchange'
+    if url==USERINFO:return 'userinfo'
+    if url.startswith('https://www.googleapis.com/calendar/v3/'):return 'calendar'
+    if url.startswith('https://gmail.googleapis.com/gmail/v1/'):return 'gmail'
+    return 'provider_request'
+
+def fail(stage,category,message,status=None):
+    LOG.warning('Google OAuth diagnostic: stage=%s category=%s http_status=%s',stage,category,status if status is not None else '-')
+    raise ValueError(f'Google {stage.replace("_"," ")}: {message} [{category}]') from None
+
 def request(url,token=None,data=None):
+    stage=request_stage(url)
     headers={'Accept':'application/json'}
     if token:headers['Authorization']='Bearer '+token
     if data is not None:headers['Content-Type']='application/x-www-form-urlencoded'
     try:
         with urlopen(Request(url,headers=headers,data=urlencode(data).encode() if data is not None else None),timeout=12) as r:
-            return json.loads(r.read(8*1024*1024))
-    except (HTTPError,URLError,TimeoutError,ValueError):raise ValueError('Google request failed. Reconnect or try again later.') from None
+            payload=json.loads(r.read(8*1024*1024))
+    except HTTPError as exc:
+        status=exc.code
+        category=None
+        try:
+            body=json.loads(exc.read(65536))
+            error=body.get('error') if isinstance(body,dict) else None
+            candidate=error.get('status') if isinstance(error,dict) else error
+            if isinstance(candidate,str) and candidate in SAFE_ERRORS:category=candidate
+        except (ValueError,TypeError,OSError):pass
+        finally:exc.close()
+        if category:fail(stage,category,SAFE_ERRORS[category],status)
+        if status==401:fail(stage,'http_401','Google rejected authentication. Check credentials or reconnect.',status)
+        if status==403:fail(stage,'http_403','Google denied access. Check enabled APIs, consent and permissions.',status)
+        if status==429:fail(stage,'http_429','Google rate limit reached. Try again later.',status)
+        if 500<=status<=599:fail(stage,'provider_unavailable','Google service temporarily unavailable. Try again later.',status)
+        fail(stage,'http_error',f'Google returned HTTP {status}. Check OAuth configuration.',status)
+    except (URLError,TimeoutError,OSError) as exc:
+        reason=exc.reason if isinstance(exc,URLError) else exc
+        if isinstance(reason,ssl.SSLError):fail(stage,'tls_error','Secure connection to Google failed. Check server TLS certificates.')
+        if isinstance(reason,socket.gaierror):fail(stage,'dns_error','Google hostname could not be resolved. Check Railway outbound DNS.')
+        if isinstance(reason,TimeoutError):fail(stage,'timeout','Google request timed out. Start a fresh connection.')
+        fail(stage,'network_error','Could not reach Google. Check Railway outbound networking.')
+    except (ValueError,TypeError):
+        fail(stage,'invalid_response','Google returned an unreadable response. Try again later.')
+    if not isinstance(payload,dict):fail(stage,'invalid_response','Google returned an unexpected response format.')
+    return payload
 
 def exchange(code,flow):
+    validate_credentials()
     t=request(TOKEN,data={'client_id':CLIENT,'client_secret':SECRET,'code':code,'code_verifier':flow['verifier'],'redirect_uri':callback_url(),'grant_type':'authorization_code'})
     token=t.get('access_token'); scopes=set(t.get('scope','').split())
     if not isinstance(token,str) or not token:raise ValueError('Google did not return an access token.')
