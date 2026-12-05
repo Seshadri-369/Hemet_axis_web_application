@@ -12,5 +12,5 @@ COPY --from=frontend /build/web/dist /app/web/dist
 USER axis
 ENV AXIS_HOST=0.0.0.0 PORT=8080 AXIS_DB=/data/axis.sqlite3 AXIS_SEED=/data/starter-backup.json PYTHONDONTWRITEBYTECODE=1
 EXPOSE 8080
-VOLUME ["/data"]
+--VOLUME ["/data"]
 CMD ["python", "server.py"]
