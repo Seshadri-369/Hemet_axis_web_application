@@ -37,7 +37,7 @@ def create_flow(purpose,owner,session):
         if len(FLOWS)>=1000:raise ValueError('Too many sign-in requests; retry later.')
         FLOWS[state]={'purpose':purpose,'owner':owner,'session':session,'verifier':verifier,'expires':time.time()+600}
     scope=IDENTITY+(' '+CAL_SCOPE if purpose=='calendar' else ' '+MAIL_SCOPE if purpose=='gmail' else '')
-    return state,AUTH+'?'+urlencode({'client_id':CLIENT,'redirect_uri':callback_url(),'response_type':'code','scope':scope,'state':state,'code_challenge':challenge,'code_challenge_method':'S256','access_type':'online','prompt':'select_account' if purpose in ('login','delete') else 'consent select_account'})
+    return state,AUTH+'?'+urlencode({'client_id':CLIENT,'redirect_uri':callback_url(),'response_type':'code','scope':scope,'state':state,'code_challenge':challenge,'code_challenge_method':'S256','access_type':'online','prompt':'select_account' if purpose in ('login','link','delete') else 'consent select_account'})
 def consume_flow(state,cookie,owner,session):
     if not state or not cookie or not secrets.compare_digest(state,cookie):raise ValueError('Sign-in state mismatch. Start again.')
     with LOCK:

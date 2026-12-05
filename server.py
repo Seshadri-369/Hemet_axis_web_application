@@ -117,7 +117,7 @@ class Handler(BaseHTTPRequestHandler):
         if p=='/auth/google/callback':return self.google_callback()
         if p=='/health':return self.respond(200,{'status':'ok'})
         if p.startswith('/s/'):return self.public_share(p[3:])
-        if p=='/privacy':return self.respond(200,page('Privacy | Hemet Axis',f"<h1>Privacy</h1><p>Axis stores your username, password hash, workspace records, attachments and selected sharing snapshots on the service server. Google sign-in stores a verified Google account identifier and email. Optional Calendar and Gmail metadata access is read-only and requested separately; temporary access tokens are held in server memory. Only explicitly selected imports are saved. Gmail reads recent Inbox subjects and dates, not message bodies or attachments. No Google data is used for advertising. You can disconnect access, remove imported records, or revoke the app in your Google Account. These records are used to provide the workspace, not advertising. Anyone with a valid sharing link can read its selected contents. You can export your data, revoke links and delete your account. </p><p>Operator: {esc(os.environ.get('AXIS_OPERATOR','Not configured'))}. Contact: {esc(os.environ.get('AXIS_CONTACT','Not configured'))}. Backup retention: {esc(os.environ.get('AXIS_BACKUP_RETENTION','Not configured'))}.</p><p><a href=\"/delete-account\">Delete account</a></p>"),'text/html; charset=utf-8',public=True)
+        if p=='/privacy':return self.respond(200,page('Privacy | Hemet Axis',f"<h1>Privacy</h1><p>Axis stores your username, password hash, workspace records, attachments and selected sharing snapshots on the service server. Google sign-in and explicit account linking store a verified Google account identifier and email. Linking requires your Axis password and allows that Google identity to sign in to your existing workspace. Optional Calendar and Gmail metadata access is read-only and requested separately; temporary access tokens are held in server memory. Only explicitly selected imports are saved. Gmail reads recent Inbox subjects and dates, not message bodies or attachments. No Google data is used for advertising. You can disconnect access, remove imported records, or revoke the app in your Google Account. These records are used to provide the workspace, not advertising. Anyone with a valid sharing link can read its selected contents. You can export your data, revoke links and delete your account. </p><p>Operator: {esc(os.environ.get('AXIS_OPERATOR','Not configured'))}. Contact: {esc(os.environ.get('AXIS_CONTACT','Not configured'))}. Backup retention: {esc(os.environ.get('AXIS_BACKUP_RETENTION','Not configured'))}.</p><p><a href=\"/delete-account\">Delete account</a></p>"),'text/html; charset=utf-8',public=True)
         if p in ('/login','/delete-account'):
             if p=='/login' and self.session():return self.redirect('/')
             deletion=p=='/delete-account'
@@ -158,7 +158,9 @@ class Handler(BaseHTTPRequestHandler):
             if not owner:return self.error(401,'Sign in required')
             if p=='/api/google/import' and self.command=='POST':return self.google_import(x,owner)
             if p=='/api/google/disconnect' and self.command=='POST':
-                google.disconnect(owner,self.session_key());return self.respond(200,{'ok':True})
+                kind=x.get('kind')
+                if kind is not None and kind not in ('calendar','gmail'):raise ValueError('Invalid Google integration')
+                google.disconnect(owner,self.session_key(),kind);return self.respond(200,{'ok':True})
             if p=='/api/logout' and self.command=='POST':
                 google.disconnect(owner,self.session_key())
                 with conn() as c:c.execute('DELETE FROM account_sessions WHERE token=?',(digest(SimpleCookie(self.headers.get('Cookie',''))[COOKIE].value),))
@@ -216,9 +218,27 @@ class Handler(BaseHTTPRequestHandler):
     def google_start(self,x):
         if not google.configured():return self.error(503,'Google OAuth is not configured by the operator.')
         purpose=x.get('purpose');owner=self.session();key=self.session_key()
-        if purpose not in ('login','calendar','gmail','delete'):raise ValueError('Invalid Google operation')
+        if purpose not in ('login','link','calendar','gmail','delete'):raise ValueError('Invalid Google operation')
         if purpose=='login' and owner:return self.error(409,'Sign out before signing in with a different account.')
-        if purpose!='login' and (not owner or not self.google_identity(owner)):return self.error(403,'Sign in with Google to use this feature.')
+        if purpose=='link':
+            if not owner or not key:return self.error(401,'Sign in to your Axis account first.')
+            if self.google_identity(owner):return self.error(409,'A Google account is already linked to this workspace.')
+            password=x.get('password')
+            if x.get('confirm') is not True or not isinstance(password,str) or not 12<=len(password)<=256:
+                return self.error(400,'Confirm linking and enter your current Axis password.')
+            # Apply the existing password-attempt limit to this sensitive operation.
+            global FAILURES
+            with LOCK:
+                FAILURES=[f for f in FAILURES if f>now()-60]
+                if len(FAILURES)>=30:return self.error(429,'Too many requests. Try again in one minute.')
+                FAILURES.append(now())
+                with conn() as c:
+                    row=c.execute('SELECT salt,password FROM accounts WHERE id=?',(owner,)).fetchone()
+                computed=password_hash(password,row['salt'] if row else DUMMY_SALT)
+                if not row or not hmac.compare_digest(computed,row['password']):
+                    return self.error(401,'Incorrect Axis password.')
+        elif purpose!='login' and (not owner or not self.google_identity(owner)):
+            return self.error(403,'Link your Google account first.')
         if purpose=='gmail' and not google.GMAIL:return self.error(403,'Gmail is disabled until operator verification.')
         if purpose=='delete' and x.get('confirm') is not True:return self.error(400,'Confirm permanent deletion first.')
         state,url=google.create_flow(purpose,owner,key)
@@ -243,8 +263,22 @@ class Handler(BaseHTTPRequestHandler):
                         c.execute('INSERT INTO account_workspaces VALUES(?,0,?)',(owner,json.dumps(starter())))
                     t=secrets.token_urlsafe(32);c.execute('DELETE FROM account_sessions WHERE expires<=?',(now(),));c.execute('INSERT INTO account_sessions VALUES(?,?,?)',(digest(t),owner,now()+SESSION_SECONDS))
                 return self.respond(303,b'',headers={'Location':'/','Set-Cookie':f'{COOKIE}={t}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_SECONDS}'+('; Secure' if SECURE else '')})
+            if purpose=='link':
+                # The existing schema already enforces one Google subject per owner
+                # and one owner per subject. Never merge by email or move records.
+                # Revalidate the same active session inside the write transaction.
+                with conn() as c:
+                    c.execute('BEGIN IMMEDIATE')
+                    active=c.execute('SELECT 1 FROM account_sessions WHERE token=? AND owner=? AND expires>?',(key,owner,now())).fetchone()
+                    if not owner or not active:raise ValueError('Axis session expired. Sign in and start again.')
+                    if c.execute('SELECT 1 FROM google_accounts WHERE owner=?',(owner,)).fetchone():
+                        raise ValueError('This workspace already has a linked Google account.')
+                    if c.execute('SELECT 1 FROM google_accounts WHERE subject=?',(u['sub'],)).fetchone():
+                        raise ValueError('This Google account belongs to another Axis workspace. No accounts or records were merged. Use a different Google account or contact the operator.')
+                    c.execute('INSERT INTO google_accounts(subject,owner,email) VALUES(?,?,?)',(u['sub'],owner,u['email']))
+                return self.redirect('/?integrations=1')
             ident=self.google_identity(owner)
-            if not ident or ident['subject']!=u['sub']:raise ValueError('Choose the same Google account used to sign in.')
+            if not ident or ident['subject']!=u['sub']:raise ValueError('Choose the Google account linked to this Axis workspace.')
             if purpose=='delete':
                 google.disconnect(owner)
                 with conn() as c:c.execute('DELETE FROM accounts WHERE id=?',(owner,))
